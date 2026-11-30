@@ -9,6 +9,75 @@ import BackToTop from './components/BackToTop';
 import { articles, faqs } from './content';
 import { useCopy } from './i18n';
 import { useSEO, appSchema, websiteSchema, organizationSchema } from './seo';
+import { getResultInsights } from './speedInsights';
+import { toNetworkInfo } from './networkInfo';
+
+const GAUGE_CENTER_X = 160;
+const GAUGE_CENTER_Y = 128;
+const GAUGE_RADIUS = 100;
+const GAUGE_ARC_LENGTH = GAUGE_RADIUS * Math.PI * 1.5;
+const NETWORK_INFO_CACHE_KEY = 'speedPings.networkInfo';
+const NETWORK_INFO_CACHE_TTL_MS = 15 * 60 * 1000;
+const NETWORK_INFO_UNAVAILABLE = {
+  isp: 'Unable to detect',
+  location: 'Unable to detect',
+  ip: 'Unable to detect',
+};
+
+const readNetworkInfoCache = () => {
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(NETWORK_INFO_CACHE_KEY) || 'null');
+    const network = cached && cached.network;
+    if (
+      !network ||
+      !Number.isFinite(cached.expiresAt) ||
+      typeof network.isp !== 'string' ||
+      typeof network.location !== 'string' ||
+      typeof network.ip !== 'string'
+    ) {
+      return null;
+    }
+
+    return cached;
+  } catch (error) {
+    console.warn('Network info cache read error:', error);
+    return null;
+  }
+};
+
+const cacheNetworkInfo = (network) => {
+  try {
+    sessionStorage.setItem(
+      NETWORK_INFO_CACHE_KEY,
+      JSON.stringify({
+        network,
+        expiresAt: Date.now() + NETWORK_INFO_CACHE_TTL_MS,
+      })
+    );
+  } catch (error) {
+    console.warn('Network info cache write error:', error);
+  }
+};
+
+const getGaugePoint = (radius, tick) => {
+  const angle = ((135 + (tick / 40) * 270) * Math.PI) / 180;
+  return {
+    x: GAUGE_CENTER_X + radius * Math.cos(angle),
+    y: GAUGE_CENTER_Y + radius * Math.sin(angle),
+  };
+};
+
+const gaugeStart = getGaugePoint(GAUGE_RADIUS, 0);
+const gaugeEnd = getGaugePoint(GAUGE_RADIUS, 40);
+const gaugeArcPath = `M ${gaugeStart.x} ${gaugeStart.y} A ${GAUGE_RADIUS} ${GAUGE_RADIUS} 0 1 1 ${gaugeEnd.x} ${gaugeEnd.y}`;
+const gaugeTicks = Array.from({ length: 41 }, (_, tick) => ({
+  tick,
+  value: tick * 4,
+  major: tick % 5 === 0,
+  start: getGaugePoint(tick % 5 === 0 ? 99 : 105, tick),
+  end: getGaugePoint(116, tick),
+  label: getGaugePoint(81, tick),
+}));
 
 function SpeedPings() {
   useSEO({
@@ -37,11 +106,15 @@ function SpeedPings() {
   const [progress, setProgress] = useState(0);
   const copy = useCopy();
 
-  const [network, setNetwork] = useState({
-    isp: 'Detecting...',
-    server: 'Nearest Test Server',
-    location: 'Detecting...',
-    ip: 'Detecting...',
+  const [network, setNetwork] = useState(() => {
+    const cached = readNetworkInfoCache();
+    return cached
+      ? cached.network
+      : {
+          isp: 'Detecting...',
+          location: 'Detecting...',
+          ip: 'Detecting...',
+        };
   });
 
   const toMbps = (bps) => {
@@ -56,32 +129,31 @@ function SpeedPings() {
 
   const loadNetworkInfo = useCallback(async () => {
     try {
-      const response = await fetch('https://ipapi.co/json/', {
+      const response = await fetch('https://ipwho.is/', {
         cache: 'no-store',
       });
 
-      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(`Network information request failed with status ${response.status}.`);
+      }
 
-      setNetwork({
-        isp: data.org || data.network || 'Unknown ISP',
-        server: 'Nearest Test Server',
-        location: `${data.city || ''}${data.city ? ', ' : ''}${data.country_name || ''}`,
-        ip: data.ip || 'Hidden',
-      });
+      const data = await response.json();
+      const networkInfo = toNetworkInfo(data);
+      setNetwork(networkInfo);
+      cacheNetworkInfo(networkInfo);
     } catch (error) {
       console.error('Network info error:', error);
 
-      setNetwork({
-        isp: 'Unable to detect',
-        server: 'Nearest Test Server',
-        location: 'Unable to detect',
-        ip: 'Hidden',
-      });
+      const cached = readNetworkInfoCache();
+      setNetwork(cached ? cached.network : NETWORK_INFO_UNAVAILABLE);
     }
   }, []);
 
   useEffect(() => {
-    loadNetworkInfo();
+    const cached = readNetworkInfoCache();
+    if (!cached || cached.expiresAt <= Date.now()) {
+      loadNetworkInfo();
+    }
 
     return () => {
       testRunIdRef.current += 1;
@@ -124,9 +196,6 @@ function SpeedPings() {
       setPing(0);
       setJitter(0);
       setProgress(4);
-
-      // Refresh network details in the background so the test can start immediately.
-      loadNetworkInfo();
 
       if (testRunIdRef.current !== runId) return;
 
@@ -220,7 +289,7 @@ function SpeedPings() {
       testRef.current = null;
       alert(error.message || 'Speed test failed.');
     }
-  }, [loadNetworkInfo, stopActiveTest, testing]);
+  }, [stopActiveTest, testing]);
 
   const getSpeedRating = () => {
     if (progress < 100 && download === 0 && upload === 0 && ping === 0) {
@@ -276,6 +345,8 @@ function SpeedPings() {
   };
 
   const speedRating = getSpeedRating();
+  const meterPercent = Math.min(download / 160, 1);
+  const needleAngle = 135 + meterPercent * 270;
 
   return (
     <div className="speed-page">
@@ -284,61 +355,127 @@ function SpeedPings() {
 
         <main>
           <section className="hero-section">
-            <div className="speed-value">{download}</div>
-            <div className="speed-unit">Mbps</div>
+            <div className="dashboard-grid">
+              <aside className="dashboard-sidebar" aria-label="Network details">
+                <h2>Connection</h2>
+                <div className="dashboard-info">
+                  <span>Provider</span>
+                  <strong>{network.isp}</strong>
+                </div>
+                <div className="dashboard-info">
+                  <span>Location</span>
+                  <strong>{network.location}</strong>
+                </div>
+                <div className="dashboard-info">
+                  <span>IP address</span>
+                  <strong>{network.ip}</strong>
+                </div>
+              </aside>
 
-            <div
-              className={`neon-ring ${testing ? 'ring-active' : ''} ${progress >= 100 ? 'ring-complete' : ''}`}
-              style={{ '--progress': `${progress}%` }}
-              role="progressbar"
-              aria-valuemin="0"
-              aria-valuemax="100"
-              aria-valuenow={Math.round(progress)}
-            >
-              <span className="progress-label">
-                {progress >= 100
-                  ? copy.completed
-                  : testing
-                    ? `${Math.round(progress)}% ${copy.testingPercent}`
-                    : copy.ready}
-              </span>
-            </div>
+              <div className="dashboard-test">
+                <div
+                  className={`speed-gauge ${testing ? 'is-testing' : ''}`}
+                  role="meter"
+                  aria-label="Download speed meter"
+                  aria-valuemin="0"
+                  aria-valuemax="160"
+                  aria-valuenow={Math.min(download, 160)}
+                  aria-valuetext={`${download} Mbps`}
+                >
+                  <svg className="speed-gauge-svg" viewBox="0 0 320 220" aria-hidden="true">
+                    <path className="speed-gauge-track" d={gaugeArcPath} />
+                    <path
+                      className="speed-gauge-value"
+                      d={gaugeArcPath}
+                      strokeDasharray={`${GAUGE_ARC_LENGTH} ${GAUGE_ARC_LENGTH}`}
+                      strokeDashoffset={GAUGE_ARC_LENGTH * (1 - meterPercent)}
+                    />
+                    <path className="speed-gauge-sweep" d={gaugeArcPath} />
+                    {gaugeTicks.map(({ tick, value, major, start, end, label }) => (
+                      <g
+                        key={tick}
+                        className={value <= download ? 'meter-tick is-active' : 'meter-tick'}
+                      >
+                        <line x1={start.x} y1={start.y} x2={end.x} y2={end.y} />
+                        {major && (
+                          <text x={label.x} y={label.y} textAnchor="middle" dominantBaseline="middle">
+                            {value}
+                          </text>
+                        )}
+                      </g>
+                    ))}
+                    <g
+                      className="speed-needle"
+                      style={{
+                        transform: `rotate(${needleAngle}deg)`,
+                        transformOrigin: `${GAUGE_CENTER_X}px ${GAUGE_CENTER_Y}px`,
+                      }}
+                    >
+                      <line
+                        x1={GAUGE_CENTER_X}
+                        y1={GAUGE_CENTER_Y}
+                        x2={GAUGE_CENTER_X + 68}
+                        y2={GAUGE_CENTER_Y}
+                      />
+                    </g>
+                    <circle
+                      className="speed-needle-hub"
+                      cx={GAUGE_CENTER_X}
+                      cy={GAUGE_CENTER_Y}
+                      r="5"
+                    />
+                  </svg>
+                  <div className="speed-gauge-content">
+                    <div className="speed-value">{download}</div>
+                    <div className="speed-unit">Mbps</div>
+                  </div>
+                </div>
+                <span className="gauge-scale">0–160 Mbps</span>
 
-            <p className="status-text">
-              {testing ? copy.statusTesting : paused ? copy.statusPaused : copy.statusReady}
-            </p>
+                <span className="gauge-progress-label">
+                  {progress >= 100
+                    ? copy.completed
+                    : testing
+                      ? `${Math.round(progress)}% ${copy.testingPercent}`
+                      : copy.ready}
+                </span>
+                <p className="status-text">
+                  {testing ? copy.statusTesting : paused ? copy.statusPaused : copy.statusReady}
+                </p>
+                <button
+                  className={`run-btn hero-action ${testing ? 'pause-mode' : ''}`}
+                  onClick={runTest}
+                >
+                  {testing ? copy.pause : paused ? copy.restart : copy.start}
+                </button>
+              </div>
 
-            <button
-              className={`run-btn hero-action ${testing ? 'pause-mode' : ''}`}
-              onClick={runTest}
-            >
-              {testing ? copy.pause : paused ? copy.restart : copy.start}
-            </button>
-          </section>
-
-          <section className="cards">
-            <div className="card">
-              <Download size={22} />
-              <p>{copy.download}</p>
-              <h3>{download} Mbps</h3>
-            </div>
-
-            <div className="card">
-              <Upload size={22} />
-              <p>{copy.upload}</p>
-              <h3>{upload} Mbps</h3>
-            </div>
-
-            <div className="card">
-              <Activity size={22} />
-              <p>{copy.ping}</p>
-              <h3>{ping} ms</h3>
-            </div>
-
-            <div className="card">
-              <Gauge size={22} />
-              <p>{copy.jitter}</p>
-              <h3>{jitter} ms</h3>
+              <div className="dashboard-metrics" aria-label="Speed test results">
+                <article className="metric-tile">
+                  <Download size={18} />
+                  <span>{copy.download}</span>
+                  <strong>{download}</strong>
+                  <small>Mbps</small>
+                </article>
+                <article className="metric-tile">
+                  <Upload size={18} />
+                  <span>{copy.upload}</span>
+                  <strong>{upload}</strong>
+                  <small>Mbps</small>
+                </article>
+                <article className="metric-tile">
+                  <Activity size={18} />
+                  <span>{copy.ping}</span>
+                  <strong>{ping}</strong>
+                  <small>ms</small>
+                </article>
+                <article className="metric-tile">
+                  <Gauge size={18} />
+                  <span>{copy.jitter}</span>
+                  <strong>{jitter}</strong>
+                  <small>ms</small>
+                </article>
+              </div>
             </div>
           </section>
 
@@ -366,31 +503,24 @@ function SpeedPings() {
             </section>
           )}
 
-          <section className="network-box">
-            <h2>{copy.networkDetails}</h2>
-
-            <div className="network-grid">
-              <div>
-                <span>{copy.isp}</span>
-                <strong>{network.isp}</strong>
+          {progress === 100 && (
+            <section className="network-box result-insights" aria-labelledby="result-insights-title">
+              <h2 id="result-insights-title">What your results suggest</h2>
+              <p>
+                These are practical clues, not a diagnosis of your provider or home network. Compare
+                more than one test before making a change.
+              </p>
+              <div className="insight-grid">
+                {getResultInsights({ download, upload, ping, jitter }).map((insight) => (
+                  <article className="insight-card" key={insight.title}>
+                    <h3>{insight.title}</h3>
+                    <p>{insight.observation}</p>
+                    <p><strong>Try this:</strong> {insight.nextStep}</p>
+                  </article>
+                ))}
               </div>
-
-              <div>
-                <span>{copy.server}</span>
-                <strong>{network.server}</strong>
-              </div>
-
-              <div>
-                <span>{copy.location}</span>
-                <strong>{network.location}</strong>
-              </div>
-
-              <div>
-                <span>{copy.ipAddress}</span>
-                <strong>{network.ip}</strong>
-              </div>
-            </div>
-          </section>
+            </section>
+          )}
 
           <section className="seo-box quick-seo-section">
             <h1 className="hero-seo-title">Free Internet Speed Test</h1>
@@ -425,8 +555,21 @@ function SpeedPings() {
             <h2>{copy.whatSpeed}</h2>
             <p>{copy.whatSpeedText}</p>
 
-            <h2>{copy.howWorks}</h2>
-            <p>{copy.howWorksText}</p>
+            <h2>How this test works and what it cannot tell you</h2>
+            <p>
+              Speed Pings runs Cloudflare's browser-based speed test. Your browser exchanges test
+              data with Cloudflare's test service to estimate download speed, upload speed, latency,
+              and jitter. The displayed result is a snapshot for this device, browser, connection,
+              and test route; it is not a guaranteed speed for your internet plan. It cannot measure
+              every route to every app, diagnose a faulty router, or separate WiFi limitations from
+              issues elsewhere on the internet.
+            </p>
+            <p>
+              To compare results fairly, use the same device and location, pause large downloads or
+              backups, and run a few tests at different times. Compare WiFi with Ethernet if
+              available. If only one app is slow, check that app's own connection status as well;
+              its server and route may differ from this test.
+            </p>
 
             <div className="content-grid">
               <article>

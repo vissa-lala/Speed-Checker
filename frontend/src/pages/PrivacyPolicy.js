@@ -34,9 +34,21 @@ export default function PrivacyPolicy() {
             <h2>Speed test results</h2>
             <p>
               Speed test results are processed to show download speed, upload speed, ping and jitter
-              in your browser during the test. We do not create user accounts or sell speed test
-              results. Unless a future feature clearly says otherwise, speed test results are not
-              stored as personal profiles by Speed Pings.
+              in your browser during the test. The test uses Cloudflare's browser-based speed test,
+              so your browser exchanges test traffic with Cloudflare's service. We do not create
+              user accounts or sell speed test results. Speed Pings does not save these results to
+              a personal account or results history.
+            </p>
+          </section>
+          <section>
+            <h2>Network details</h2>
+            <p>
+              To display your public IP address, approximate location, and internet provider, the
+              browser requests this information from ipwho.is. The service receives your public IP
+              address to provide the lookup. Successfully returned details are displayed on the
+              page and temporarily cached in this browser tab for up to 15 minutes to reduce
+              repeated requests. This information is not needed to run the speed test. You can
+              block the request with browser privacy controls; the speed test itself can still run.
             </p>
           </section>
           <section>
